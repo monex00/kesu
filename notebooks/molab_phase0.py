@@ -149,7 +149,7 @@ def _(HAND, IAM, sh):
 
 @app.cell
 def _(mo):
-    read_button = mo.ui.run_button(label="read the test words with TrOCR")
+    read_button = mo.ui.switch(label="read the test words with TrOCR")
     mo.vstack([mo.md("**TrOCR.** All 4,614 test words, real ink and `hand.pt`'s, most likely and sampled at temperature 1. "
                      "Paper: real test ink 77.7% read exactly; the base model (never saw IAM) 56.6% sampled."), read_button])
     return (read_button,)
@@ -182,7 +182,7 @@ def _(mo):
     steps = mo.ui.number(start=100, stop=200_000, step=100, value=30_000, label="steps")
     dropout = mo.ui.dropdown(options=["0", "0.2"], value="0", label="dropout")
     upload_every = mo.ui.number(start=1, stop=120, value=10, label="upload every (minutes)")
-    train_button = mo.ui.run_button(label="train")
+    train_button = mo.ui.switch(label="train")
     mo.vstack([mo.md("**Train** the base handwriting recipe (`--profile a100`, preset `mix`) on the training words, keeping the "
                      "checkpoint with the lowest loss on the validation words, as in the paper's appendix. Paper, grid 0.02: "
                      "0.800 nats a pen move and 58.9% read exactly (mean of two seeds); with dropout 0.2, 0.775 and 69.0%. "
@@ -247,15 +247,16 @@ def _(REPO, json, mo, run_name):
 def _(IAM, TRAINED, mo, sh):
     # the trained model on the test words: nats a pen move and TrOCR on samples at temperature 1, the paper's two numbers
     mo.stop(TRAINED is None)
-    sh("tools/legible.py", TRAINED, "--dataset", IAM["train"], "--test", IAM["test"], "--each", "4614", "--sampled",
+    _read = sh("tools/legible.py", TRAINED, "--dataset", IAM["train"], "--test", IAM["test"], "--each", "4614", "--sampled",
        "--out", f"{TRAINED.rsplit('/', 1)[0]}/legible_sampled.md", log="trained_legible.log")
+    _read
     return
 
 
 @app.cell
 def _(mo):
     probe_minutes = mo.ui.number(start=10, stop=600, value=150, label="minutes")
-    probe_button = mo.ui.run_button(label="start the idle probe")
+    probe_button = mo.ui.switch(label="start the idle probe")
     mo.vstack([mo.md("**Idle probe.** One cell that runs for longer than 90 minutes with nobody touching the page, writing a "
                      "heartbeat to the hub every 5 minutes. If the heartbeats stop before the end, molab shut the session down."),
                mo.hstack([probe_minutes, probe_button])])
