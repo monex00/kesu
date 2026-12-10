@@ -526,6 +526,13 @@ def tiny_ink(path, n, writer_names, text="ab"):
     save_words(rows, str(path))
 
 
+def test_dataset_specs_reads_weights_and_keeps_windows_drives():
+    from pengpt import dataset_specs
+    assert dataset_specs("a.hand.parquet, b.hand.parquet:2,c.hand.parquet:0.5") == [("a.hand.parquet", 1.0), ("b.hand.parquet", 2.0),
+                                                                                   ("c.hand.parquet", 0.5)]
+    assert dataset_specs(r"C:\d\a.hand.parquet,D:\b.hand.parquet:9") == [(r"C:\d\a.hand.parquet", 1.0), (r"D:\b.hand.parquet", 9.0)]
+
+
 def test_create_datasets_mixes_weighted_datasets(tmp_path):
     tiny_ink(tmp_path / "a.hand.parquet", 40, ["sam"])
     tiny_ink(tmp_path / "b.hand.parquet", 200, ["w1", "w2", ""], text="cd")
