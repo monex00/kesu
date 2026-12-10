@@ -634,7 +634,8 @@ class PenDataset:
 def dataset_specs(spec):
     out = []
     for part in spec.split(","):
-        path, _, weight = part.strip().partition(":")
+        path, _, weight = part.strip().rpartition(":")
+        path, weight = (path, weight) if path and weight.replace(".", "", 1).isdigit() else (part.strip(), "")  # C:\ is not a weight
         out.append((path, float(weight or 1)))
     return out
 
