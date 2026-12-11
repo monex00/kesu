@@ -143,19 +143,57 @@ def main():
             out.append((r["label"], t, {f: st.decode(t[:max(1, round(f * len(t)))]) for f in seen}))
         return out
 
-    def rank_of(prop, label, pts, whole):
-        s = prop.scores(pts, whole)
-        i = prop.index.get(plain(label))
-        return (s >= s[i]).sum() if i is not None else 10 ** 9, s  # ties count against the true word
+    def fit_of(prop, pts, whole):  # the proposer's own evidence for every dictionary word, without frequency
+        keep, (prop.shape, prop.prior) = (prop.shape, prop.prior), (1.0, 0.0)
+        fit = prop.scores(pts, whole)
+        prop.shape, prop.prior = keep
+        return fit
 
-    tune = inks(words_of(args.tune, args.tune_words, args.seed + 1))
+    def rank(s, label):
+        i = prop.index.get(plain(label))
+        return (s >= s[i]).sum() if i is not None else 10 ** 9  # ties count against the true word
+
+    def proposed(items, f, weights):
+        # each word's rank, and its first read_k proposals with their fit and frequency, for the pen models to judge
+        ranks, lists, took = [], [], 0.0
+        for lab, _, pts in items:
+            t1 = time.perf_counter()
+            fit = fit_of(prop, pts[f], f >= 1)
+            s = weights[0] * fit + weights[1] * np.log(10) * prop.zipf
+            took += time.perf_counter() - t1
+            ranks.append(rank(s, lab))
+            i = np.argsort(-s)[:args.read_k]
+            lists.append(([prop.words[j] for j in i], fit[i], prop.zipf[i]))
+        return np.array(ranks), lists, took / max(len(items), 1)
+
+    def judged(model, dataset, items, rows, lists, f):
+        # the pen model's cost of the ink under each proposed word (the better of lower case and capitalised)
+        out, took = [], 0.0
+        for (lab, _, _), r, (cands, fit, zipf) in zip(items, rows, lists):
+            tok = dataset.stroke_tok.encode_word(to_points(r["strokes"]))  # each model reads ink in its own tokens
+            texts = [v for w in cands for v in dict.fromkeys([w, w.capitalize()])]
+            t1 = time.perf_counter()
+            c = costs(model, dataset, tok, texts, max(1, round(f * len(tok))), end=f >= 1)
+            took += time.perf_counter() - t1
+            pen = np.array([min(c[k] for k, v in enumerate(texts) if v.lower() == w) for w in cands])
+            out.append((plain(lab), [plain(w) for w in cands], pen, fit, zipf))
+        return out, took / max(len(items), 1)
+
+    def read_with(judgements, a, b):  # one score: the pen model's log-likelihood, plus the proposer's fit and frequency
+        top1, top5 = [], []
+        for lab, cands, pen, fit, zipf in judgements:
+            order = list(dict.fromkeys(cands[k] for k in np.argsort(-(-pen + a * fit + b * np.log(10) * zipf))))
+            top1.append(order[0] == lab)
+            top5.append(lab in order[:5])
+        return np.mean(top1), np.mean(top5)
+
+    tune_rows = words_of(args.tune, args.tune_words, args.seed + 1)
+    tune = inks(tune_rows)
     prop, best = make(), {}
+    grid = [(a, b) for a in ((0.25, 0.5, 1, 2) if args.transcriber else (0, 0.1, 0.25, 0.5, 1)) for b in (0, 0.5, 1, 2) if a or b]
     for f in seen:  # one pair of weights for whole words, one for words in progress, chosen on other words
-        grid = [(a, b) for a in ((0.25, 0.5, 1, 2) if args.transcriber else (0, 0.1, 0.25, 0.5, 1)) for b in (0, 0.5, 1, 2) if a or b]
-        recall = [0.0] * len(grid)
-        for g, (a, b) in enumerate(grid):
-            prop.shape, prop.prior = a, b
-            recall[g] = np.mean([rank_of(prop, lab, pts[f], f >= 1)[0] <= 64 for lab, _, pts in tune])
+        fits = [fit_of(prop, pts[f], f >= 1) for _, _, pts in tune]
+        recall = [np.mean([rank(a * fit + b * np.log(10) * prop.zipf, lab) <= 64 for fit, (lab, _, _) in zip(fits, tune)]) for a, b in grid]
         best[f] = grid[int(np.argmax(recall))]
         print(f"seen {f:.0%}: shape {best[f][0]}, frequency {best[f][1]}, recall@64 on {args.tune} {max(recall):.1%}", flush=True)
     rows = words_of(args.test, args.words, args.seed)
@@ -163,40 +201,32 @@ def main():
     oov = np.mean([plain(lab) not in set(words) for lab, _, _ in test])
     lines = ["| Ink seen | " + " | ".join(f"In first {k}" for k in ks) + " | ms to propose |", "|---" * (len(ks) + 2) + "|"]
     models = [(os.path.basename(os.path.dirname(os.path.abspath(c))), *P.load_for_sampling(c, "cpu")[:2]) for c in args.checkpoints]
-    read = ["| Model | Ink seen | Read first | In first 5 | ms to read |", "|---|---|---|---|---|"]
+    read = ["| Model | Ink seen | Pen model alone: first | in first 5 | All three: first | in first 5 | weights | ms to read |",
+            "|---|---|---|---|---|---|---|---|"]
+    joint = [(a, b) for a in (0, 0.25, 0.5, 1, 2) for b in (0, 0.5, 1, 2)]
     for f in seen:
-        prop.shape, prop.prior = best[f]
-        ranks, took, lists = [], 0.0, []
-        for lab, tok, pts in test:
-            t1 = time.perf_counter()
-            r, s = rank_of(prop, lab, pts[f], f >= 1)
-            took += time.perf_counter() - t1
-            ranks.append(r)
-            lists.append([prop.words[i] for i in np.argsort(-s)[:args.read_k]])
-        ranks = np.array(ranks)
-        lines.append(f"| {f:.0%} | " + " | ".join(f"{np.mean(ranks <= k):.1%}" for k in ks) + f" | {1000 * took / len(test):.0f} |")
+        ranks, lists, took = proposed(test, f, best[f])
+        lines.append(f"| {f:.0%} | " + " | ".join(f"{np.mean(ranks <= k):.1%}" for k in ks) + f" | {1000 * took:.0f} |")
         print(lines[-1], flush=True)
+        if not models:
+            continue
+        _, tune_lists, _ = proposed(tune, f, best[f])
         for name, model, dataset in models:
             model.eval()
-            top1, top5, took = [], [], 0.0
-            for (lab, _, _), r, cands in zip(test, rows, lists):
-                tok = dataset.stroke_tok.encode_word(to_points(r["strokes"]))  # each model reads ink in its own tokens
-                texts = [v for w in cands for v in dict.fromkeys([w, w.capitalize()])]
-                t1 = time.perf_counter()
-                c = costs(model, dataset, tok, texts, max(1, round(f * len(tok))), end=f >= 1)
-                took += time.perf_counter() - t1
-                order = list(dict.fromkeys(plain(texts[i]) for i in np.argsort(c)))
-                top1.append(order[0] == plain(lab))
-                top5.append(plain(lab) in order[:5])
-            read.append(f"| {name} | {f:.0%} | {np.mean(top1):.1%} | {np.mean(top5):.1%} | {1000 * took / len(test):.0f} |")
+            on_tune, _ = judged(model, dataset, tune, tune_rows, tune_lists, f)
+            a, b = joint[int(np.argmax([read_with(on_tune, a, b)[0] for a, b in joint]))]
+            on_test, took = judged(model, dataset, test, rows, lists, f)
+            alone, both = read_with(on_test, 0, 0), read_with(on_test, a, b)
+            read.append(f"| {name} | {f:.0%} | {alone[0]:.1%} | {alone[1]:.1%} | {both[0]:.1%} | {both[1]:.1%} | {a}/{b} | {1000 * took:.0f} |")
             print(read[-1], flush=True)
     text = ("\n".join(lines) + f"\n\n{len(test)} words of {args.test}; {oov:.1%} are not among the {len(words)} dictionary words, so "
             f"no list can hold them. Weights chosen on {args.tune}: " + ", ".join(f"{f:.0%} {a}/{b}" for f, (a, b) in best.items()) +
             " (shape/frequency).\n")
     if models:
         text += ("\n" + "\n".join(read) + f"\n\nEach model scores the first {args.read_k} proposed words, each also capitalised, "
-                 "against the ink (`tools/read.py`'s costs); a word counts as read when it matches the label ignoring case and "
-                 "punctuation.\n")
+                 "against the ink (`tools/read.py`'s costs). *Alone* ranks them by that cost; *all three* adds the proposer's fit "
+                 "and the word's log frequency, with weights (fit/frequency) chosen on the tuning words. A word counts as read "
+                 "when it matches the label ignoring case and punctuation.\n")
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     with open(args.out, "w") as fh:
         fh.write(text)

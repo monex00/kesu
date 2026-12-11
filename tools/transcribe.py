@@ -135,6 +135,7 @@ class CTCProposer:
     def fit(self, points, whole=True):
         key = (id(points), whole)
         if key not in self.cache:
+            self.cache = {k: v for k, v in self.cache.items() if k[0] == key[0]}  # only the ink being read now
             logp = self.model.log_probs(points)
             if len(logp):
                 both = np.where(self.unknown, -1e30, self.spell.scores(logp)[0 if whole else 1])
