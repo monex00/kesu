@@ -34,6 +34,27 @@ def test_whole_word_scores_are_ctc_and_beginnings_score_words_in_progress():
     assert part[1] > part[2] + 5
 
 
+def test_the_prefix_tree_scores_words_that_share_beginnings_like_one_word_at_a_time():
+    def alone(logp, l):  # plain CTC forward over one word's states; the best state but the leading blank is its best beginning
+        ext = [0] + [x for c in l for x in (c, 0)]
+        a = np.full(len(ext), -np.inf)
+        a[0], a[1] = logp[0, 0], logp[0, ext[1]]
+        for t in range(1, len(logp)):
+            b = a.copy()
+            for s in range(1, len(ext)):
+                b[s] = np.logaddexp(a[s], a[s - 1])
+                if s > 1 and ext[s] and ext[s] != ext[s - 2]:
+                    b[s] = np.logaddexp(b[s], a[s - 2])
+            a = b + logp[t, ext]
+        return np.logaddexp(a[-1], a[-2]), a[1:].max()
+    torch.manual_seed(1)
+    logp = torch.randn(15, 4).log_softmax(-1)
+    labels = [[1], [1, 1], [1, 1, 2], [1, 2], [1, 2, 2, 3], [2, 1], [3, 3, 3]]
+    whole, part = prefix_scores(logp, labels)
+    want = np.array([alone(logp.double().numpy(), l) for l in labels])
+    assert np.allclose(whole, want[:, 0], atol=1e-4) and np.allclose(part, want[:, 1], atol=1e-4)
+
+
 def test_a_small_transcriber_learns_two_words_and_proposes_them():
     torch.manual_seed(0)
     t = np.linspace(0, 1, 60, dtype=np.float32)

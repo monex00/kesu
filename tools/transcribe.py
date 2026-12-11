@@ -79,40 +79,45 @@ class Transcriber(nn.Module):
 
 
 class Spellings:
-    # many words, laid out once for CTC: each word's letters with a blank around every one
+    # many words in a prefix tree, so words that begin alike share their CTC states: a node is a letter after its
+    # parent's, with two states, the letter and the blank after it; the root holds the leading blank
 
     def __init__(self, labels, device="cpu"):
-        W, L = len(labels), max(len(l) for l in labels)
-        lab = torch.zeros(W, L, dtype=torch.long)
-        for i, l in enumerate(labels):
-            lab[i, :len(l)] = torch.tensor(l, dtype=torch.long)
-        self.n = torch.tensor([len(l) for l in labels])
-        S = 2 * L + 1
-        self.ext = torch.zeros(W, S, dtype=torch.long)
-        self.ext[:, 1::2] = lab
-        self.valid = torch.arange(S)[None] < (2 * self.n + 1)[:, None]
-        self.skip = torch.zeros(W, S, dtype=torch.bool)
-        self.skip[:, 3::2] = (lab[:, 1:] != lab[:, :-1]) & (lab[:, 1:] > 0)
-        self.ext, self.valid, self.skip, self.n = (t.to(device) for t in (self.ext, self.valid, self.skip, self.n))
+        kids, par, let, self.end = [{}], [0], [0], []
+        for l in labels:
+            n = 0
+            for c in l:
+                if c not in kids[n]:
+                    kids[n][c] = len(par)
+                    kids.append({}), par.append(n), let.append(c)
+                n = kids[n][c]
+            self.end.append(n)
+        depth = np.zeros(len(par), int)
+        for n in range(1, len(par)):  # a parent always comes before its children
+            depth[n] = depth[par[n]] + 1
+        par, let = torch.tensor(par), torch.tensor(let)
+        self.same = (let == let[par]) | (par == 0)  # no skip from the parent's letter when it is the same letter, or the root
+        self.first = (par == 0) & (torch.arange(len(par)) > 0)
+        self.levels = [torch.from_numpy(np.flatnonzero(depth == d)).to(device) for d in range(1, depth.max() + 1)]
+        self.par, self.let, self.same, self.first, self.end = (t.to(device) for t in (par, let, self.same, self.first, torch.tensor(self.end)))
 
     @torch.inference_mode()
     def scores(self, logp):
         # CTC forward pass of one ink against every word at once: the log-likelihood that the ink spells the whole
         # word, and that it spells some beginning of it (the best one), the score of a word still being written
-        logp = logp.to(self.ext.device)
-        W, S = self.ext.shape
-        neg = torch.full((W, 1), -1e30, device=logp.device)
-        a = torch.full((W, S), -1e30, device=logp.device)
-        a[:, 0] = logp[0, 0]
-        a[:, 1] = torch.where(self.n > 0, logp[0][self.ext[:, 1]], -1e30)
+        logp, neg = logp.to(self.par.device), torch.tensor(-1e30, device=self.par.device)
+        L = torch.where(self.first, logp[0][self.let], neg)
+        B = torch.full_like(L, -1e30)
+        B[0] = logp[0, 0]
         for t in range(1, len(logp)):
-            prev2 = torch.where(self.skip, torch.cat([neg, neg, a[:, :-2]], 1), -1e30)
-            a = torch.logsumexp(torch.stack([a, torch.cat([neg, a[:, :-1]], 1), prev2]), 0) + logp[t][self.ext]
-            a = torch.where(self.valid, a, -1e30)
-        last = 2 * self.n
-        whole = torch.logaddexp(a.gather(1, last[:, None])[:, 0], a.gather(1, (last - 1).clamp(min=0)[:, None])[:, 0])
-        part = torch.where(self.valid & (torch.arange(S, device=a.device)[None] > 0), a, -1e30).max(1).values
-        return whole.cpu().numpy(), part.cpu().numpy()
+            into = torch.logaddexp(torch.logaddexp(L, B[self.par]), torch.where(self.same, neg, L[self.par]))
+            L, B = into + logp[t][self.let], torch.logaddexp(B, L) + logp[t, 0]
+            L[0] = neg
+        best = torch.maximum(L, B)
+        best[0] = neg
+        for ix in self.levels:  # the best beginning on the way down to each node
+            best[ix] = torch.maximum(best[ix], best[self.par[ix]])
+        return torch.logaddexp(L, B)[self.end].cpu().numpy(), best[self.end].cpu().numpy()
 
 
 def prefix_scores(logp, labels):
